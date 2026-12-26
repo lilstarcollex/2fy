@@ -28,6 +28,7 @@ installers/
 *.p12
 *.pfx
 *.key
+*.2fabak
 
 # Logs and temporary files
 logs/

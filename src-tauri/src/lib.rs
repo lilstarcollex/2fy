@@ -1,4 +1,9 @@
-use serde::{Deserialize, Serialize};
+mod accounts;
+mod backup;
+
+use accounts::{Account, AccountInput, AccountLabel, CopyField, find_account, upsert};
+use arboard::SetExtWindows;
+use serde::Serialize;
 use std::{
     fs,
     path::PathBuf,
@@ -7,21 +12,7 @@ use std::{
 };
 use tauri::{AppHandle, Manager, State};
 use totp_rs::{Algorithm, Builder, Secret, Totp};
-use uuid::Uuid;
-use zeroize::{Zeroize, ZeroizeOnDrop};
-
-#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
-struct Account {
-    id: String,
-    name: String,
-    secret: String,
-}
-
-#[derive(Serialize)]
-struct AccountLabel {
-    id: String,
-    name: String,
-}
+use zeroize::Zeroize;
 
 #[derive(Serialize)]
 struct AccountCode {
@@ -34,6 +25,18 @@ struct AccountCode {
 struct AuthSession {
     verified_at: Mutex<Option<Instant>>,
     quick_secret: Mutex<Option<String>>,
+    vault_write: Mutex<()>,
+}
+
+impl AuthSession {
+    fn begin_write(&self) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+        let guard = self
+            .vault_write
+            .lock()
+            .map_err(|_| "Хранилище недоступно")?;
+        ensure_unlocked(self)?;
+        Ok(guard)
+    }
 }
 
 impl Drop for AuthSession {
@@ -199,12 +202,16 @@ fn save_accounts(app: &AppHandle, accounts: &[Account]) -> Result<(), String> {
     }
 }
 
-fn totp(secret: &str) -> Result<Totp, String> {
-    let mut cleaned = secret
+fn normalize_secret(secret: &str) -> String {
+    secret
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '-')
-        .collect::<String>()
-        .to_ascii_uppercase();
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+fn totp(secret: &str) -> Result<Totp, String> {
+    let mut cleaned = normalize_secret(secret);
     let parsed_secret = Secret::try_from_base32(&cleaned);
     cleaned.zeroize();
     let secret =
@@ -272,13 +279,7 @@ fn list_accounts(
 ) -> Result<Vec<AccountLabel>, String> {
     ensure_unlocked(&session)?;
     let accounts = load_accounts(&app)?;
-    Ok(accounts
-        .iter()
-        .map(|a| AccountLabel {
-            id: a.id.clone(),
-            name: a.name.clone(),
-        })
-        .collect())
+    Ok(accounts.iter().map(Account::label).collect())
 }
 
 #[tauri::command]
@@ -326,11 +327,7 @@ fn generate_code(
             return Err(error);
         }
     };
-    let normalized = secret
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '-')
-        .collect::<String>()
-        .to_ascii_uppercase();
+    let normalized = normalize_secret(&secret);
     secret.zeroize();
     let mut stored = session
         .quick_secret
@@ -384,43 +381,55 @@ fn clear_quick_code(session: State<'_, AuthSession>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn add_account(
+fn save_account(
     app: AppHandle,
     session: State<'_, AuthSession>,
-    name: String,
-    mut secret: String,
+    input: AccountInput,
+) -> Result<(), String> {
+    let _guard = session.begin_write()?;
+    let mut accounts = load_accounts(&app)?;
+    upsert(&mut accounts, input)?;
+    save_accounts(&app, &accounts)
+}
+
+#[tauri::command]
+fn copy_credentials(
+    app: AppHandle,
+    session: State<'_, AuthSession>,
+    id: String,
+    field: CopyField,
 ) -> Result<(), String> {
     ensure_unlocked(&session)?;
-    let name = name.trim();
-    if name.is_empty() {
-        secret.zeroize();
-        return Err("Введите название аккаунта".into());
+    let accounts = load_accounts(&app)?;
+    let text = find_account(&accounts, &id)?.clipboard_text(field)?;
+    let error = "Не удалось скопировать данные. Попробуйте ещё раз.";
+    arboard::Clipboard::new()
+        .map_err(|_| error)?
+        .set()
+        .exclude_from_monitoring()
+        .text(text.as_str())
+        .map_err(|_| error.into())
+}
+
+#[tauri::command]
+async fn open_website(
+    app: AppHandle,
+    session: State<'_, AuthSession>,
+    id: String,
+) -> Result<(), String> {
+    use windows::{Foundation::Uri, System::Launcher, core::HSTRING};
+    ensure_unlocked(&session)?;
+    let url = find_account(&load_accounts(&app)?, &id)?.url()?;
+    let error = "Не удалось открыть сайт в браузере";
+    let uri = Uri::CreateUri(&HSTRING::from(url.as_str())).map_err(|_| error)?;
+    let opened = Launcher::LaunchUriAsync(&uri)
+        .map_err(|_| error)?
+        .await
+        .map_err(|_| error)?;
+    if !opened {
+        return Err(error.into());
     }
-    let mut cleaned = secret
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '-')
-        .collect::<String>()
-        .to_ascii_uppercase();
-    secret.zeroize();
-    let valid = totp(&cleaned);
-    if let Err(error) = valid {
-        let mut cleaned = cleaned;
-        cleaned.zeroize();
-        return Err(error);
-    }
-    let mut accounts = match load_accounts(&app) {
-        Ok(accounts) => accounts,
-        Err(error) => {
-            cleaned.zeroize();
-            return Err(error);
-        }
-    };
-    accounts.push(Account {
-        id: Uuid::new_v4().to_string(),
-        name: name.to_string(),
-        secret: cleaned,
-    });
-    save_accounts(&app, &accounts)
+    Ok(())
 }
 
 #[tauri::command]
@@ -429,7 +438,7 @@ fn remove_account(
     session: State<'_, AuthSession>,
     id: String,
 ) -> Result<(), String> {
-    ensure_unlocked(&session)?;
+    let _guard = session.begin_write()?;
     let mut accounts = load_accounts(&app)?;
     accounts.retain(|a| a.id != id);
     save_accounts(&app, &accounts)
@@ -442,12 +451,16 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .invoke_handler(tauri::generate_handler![
             verify_hello,
+            backup::export_accounts,
+            backup::import_accounts,
             list_accounts,
             list_codes,
             generate_code,
             refresh_quick_code,
             clear_quick_code,
-            add_account,
+            save_account,
+            copy_credentials,
+            open_website,
             remove_account
         ])
         .run(tauri::generate_context!())

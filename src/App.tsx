@@ -1,21 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { Fingerprint, KeyRound, LockKeyhole, Copy, Plus, ShieldCheck, Trash2, Zap, LoaderCircle, ShieldAlert, Check, X } from "lucide-react";
+import { Fingerprint, KeyRound, LockKeyhole, Copy, Plus, ShieldCheck, Zap, LoaderCircle, ShieldAlert, Check, X } from "lucide-react";
+import { AccountCard, type Code } from "@/components/AccountCard";
+import { AccountDialog, type Account } from "@/components/AccountDialog";
+import { BackupActions } from "@/components/BackupActions";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Progress } from "@/components/ui/progress";
 import { Separator } from "@/components/ui/separator";
-import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import "./App.css";
-
-type Account = { id: string; name: string };
-type Code = { id: string; code: string; remaining: number };
 
 function App() {
   const [unlocked, setUnlocked] = useState(false);
@@ -28,11 +24,7 @@ function App() {
   const [quickError, setQuickError] = useState("");
   const [copyError, setCopyError] = useState("");
   const [copied, setCopied] = useState("");
-  const [dialogOpen, setDialogOpen] = useState(false);
-  const [newName, setNewName] = useState("");
-  const [newSecret, setNewSecret] = useState("");
-  const [formError, setFormError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [editor, setEditor] = useState<Account | "new" | null>(null);
   const didStart = useRef(false);
   const quickActive = useRef(false);
 
@@ -47,6 +39,8 @@ function App() {
 
   const authenticate = useCallback(async () => {
     quickActive.current = false;
+    setEditor(null);
+    setAccounts([]);
     setAuthBusy(true);
     setAuthError("");
     try {
@@ -124,21 +118,10 @@ function App() {
     }
   };
 
-  const saveAccount = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    setFormError("");
-    setBusy(true);
-    try {
-      await invoke("add_account", { name: newName, secret: newSecret });
-      setNewName("");
-      setNewSecret("");
-      setDialogOpen(false);
-      await loadData();
-    } catch (error) {
-      setFormError(String(error));
-    } finally {
-      setBusy(false);
-    }
+  const accountSaved = () => {
+    setEditor(null);
+    setAuthError("");
+    void loadData().catch((error) => setAuthError(String(error)));
   };
 
   const deleteAccount = async (id: string) => {
@@ -193,24 +176,17 @@ function App() {
         <section className="welcome-row">
           <div>
             <p className="eyebrow">ВАШЕ ХРАНИЛИЩЕ</p>
-            <h1>Коды доступа</h1>
-            <p className="subtitle">Одно касание — и код уже в буфере обмена.</p>
+            <h1>Аккаунты и коды</h1>
+            <p className="subtitle">Копируйте логин, пароль и 2FA-ключ по отдельности или вместе.</p>
           </div>
-          <Dialog open={dialogOpen} onOpenChange={(open) => { setDialogOpen(open); if (!open) { setFormError(""); setNewName(""); setNewSecret(""); } }}>
-            <DialogTrigger asChild><Button size="lg"><Plus /> Добавить аккаунт</Button></DialogTrigger>
-            <DialogContent>
-              <DialogHeader>
-                <DialogTitle>Новый аккаунт</DialogTitle>
-                <DialogDescription>Секрет останется на этом компьютере в зашифрованном хранилище.</DialogDescription>
-              </DialogHeader>
-              <form onSubmit={saveAccount} className="form-stack">
-                <div className="field-stack"><Label htmlFor="account-name">Название</Label><Input id="account-name" autoFocus placeholder="Например, GitHub" value={newName} onChange={(e) => setNewName(e.target.value)} /></div>
-                <div className="field-stack"><Label htmlFor="account-secret">Секретный ключ</Label><Textarea id="account-secret" placeholder="Вставьте ключ Base32" value={newSecret} onChange={(e) => setNewSecret(e.target.value)} rows={3} /></div>
-                {formError && <p className="form-error">{formError}</p>}
-                <DialogFooter><Button type="button" variant="outline" onClick={() => setDialogOpen(false)}>Отмена</Button><Button type="submit" disabled={busy}>{busy ? <LoaderCircle className="animate-spin" /> : <Plus />}Сохранить</Button></DialogFooter>
-              </form>
-            </DialogContent>
-          </Dialog>
+          <Button size="lg" onClick={() => setEditor("new")}><Plus /> Добавить аккаунт</Button>
+          {editor && (
+            <AccountDialog
+              account={editor === "new" ? undefined : editor}
+              onClose={() => setEditor(null)}
+              onSaved={accountSaved}
+            />
+          )}
         </section>
 
         <section className="quick-section">
@@ -229,26 +205,24 @@ function App() {
         </section>
 
         <section className="accounts-section">
-          <div className="section-heading"><div><h2>Сохранённые аккаунты</h2><p>{accounts.length ? `${accounts.length} ${accounts.length === 1 ? "аккаунт" : accounts.length < 5 ? "аккаунта" : "аккаунтов"}` : "Ваши личные коды"}</p></div><span className="local-note"><LockKeyhole size={13} /> Только на этом устройстве</span></div>
+          <div className="section-heading">
+            <div>
+              <h2>Сохранённые аккаунты</h2>
+              <p>{accounts.length ? `Всего аккаунтов — ${accounts.length}` : "Ваши личные коды"}</p>
+            </div>
+            <BackupActions count={accounts.length} onImported={accountSaved} />
+          </div>
           {accounts.length === 0 ? (
-            <Card className="empty-card"><CardContent className="empty-content"><div className="empty-icon"><KeyRound size={22} /></div><h3>Здесь пока пусто</h3><p>Добавьте аккаунт, чтобы ваши коды всегда были под рукой.</p><Button variant="outline" onClick={() => setDialogOpen(true)}><Plus /> Добавить первый аккаунт</Button></CardContent></Card>
+            <Card className="empty-card"><CardContent className="empty-content"><div className="empty-icon"><KeyRound size={22} /></div><h3>Здесь пока пусто</h3><p>Сохраните первый аккаунт с 2FA-ключом.</p><Button variant="outline" onClick={() => setEditor("new")}><Plus /> Добавить первый аккаунт</Button></CardContent></Card>
           ) : (
             <div className="account-list">
-              {accounts.map((account) => {
-                const item = codes[account.id];
-                return <Card className="account-card" key={account.id}>
-                  <div className="account-symbol"><KeyRound size={18} /></div>
-                  <div className="account-main"><div className="account-name">{account.name}</div><div className="account-caption">Аутентификатор</div></div>
-                  <div className="code-area"><div className="code-value">{item?.code?.match(/.{1,3}/g)?.join(" ") ?? "••• •••"}</div><Progress value={item ? ((30 - item.remaining) / 30) * 100 : 0} className="code-progress" /><span className="countdown">{item?.remaining ?? 30} сек.</span></div>
-                  <div className="row-actions">
-                    <Tooltip><TooltipTrigger asChild><Button variant="outline" size="icon" aria-label={`Скопировать код ${account.name}`} disabled={!item} onClick={() => item && void copyCode(item.code, account.id)}>{copied === account.id ? <Check /> : <Copy />}</Button></TooltipTrigger><TooltipContent>Скопировать код</TooltipContent></Tooltip>
-                    <Dialog>
-                      <Tooltip><TooltipTrigger asChild><DialogTrigger asChild><Button variant="ghost" size="icon" aria-label={`Удалить аккаунт ${account.name}`}><Trash2 /></Button></DialogTrigger></TooltipTrigger><TooltipContent>Удалить аккаунт</TooltipContent></Tooltip>
-                      <DialogContent><DialogHeader><DialogTitle>Удалить аккаунт?</DialogTitle><DialogDescription>«{account.name}» и его секрет будут удалены с этого компьютера.</DialogDescription></DialogHeader><DialogFooter><DialogClose asChild><Button variant="outline">Отмена</Button></DialogClose><DialogClose asChild><Button variant="destructive" onClick={() => void deleteAccount(account.id)}>Удалить</Button></DialogClose></DialogFooter></DialogContent>
-                    </Dialog>
-                  </div>
-                </Card>;
-              })}
+              {accounts.map((account) => (
+                <AccountCard
+                  key={account.id} account={account} code={codes[account.id]}
+                  onEdit={() => setEditor(account)}
+                  onDelete={() => void deleteAccount(account.id)}
+                />
+              ))}
             </div>
           )}
         </section>
